@@ -58,6 +58,20 @@ BRAIN_MODEL=claude:<model id> uv run brain ask "What did we decide about retriev
 - Claude on Bedrock goes through the `bedrock:` provider; the caching defaults above apply to Anthropic's API only.
 - Every run logs requests, tokens, cache reads and writes, and cost (from Pydantic AI's price table) to `.brain/runs`.
 
+## Using OpenAI, and testing both in one sitting
+
+OpenAI models work the same way with `openai:<model id>` and `OPENAI_API_KEY`. Pydantic AI sends them through OpenAI's Responses API, which current OpenAI models need for tool calls.
+
+Pass `--model` more than once to ask the same question of several models back to back:
+
+```bash
+export ANTHROPIC_API_KEY=...
+export OPENAI_API_KEY=...
+uv run brain smoke --model claude:<model id> --model openai:<model id>
+```
+
+Every key is checked before anything is sent, so a missing key costs nothing. Each model prints its answer, citations and usage, then a summary lists PASS or FAIL, tokens and cost per model with a total. One model failing doesn't stop the next. The exit code is 0 only if every model passes. `--model` also overrides any `BRAIN_<ROLE>_MODEL` you have set, so the run tests exactly the models you name.
+
 The `live-smoke` GitHub workflow runs the same check by hand: add the `ANTHROPIC_API_KEY` repository secret, then run the workflow with a model. Locally, `BRAIN_LIVE_MODEL=claude:<model id> uv run pytest -m live` does the same through pytest.
 
 Point it at your own notes with `BRAIN_BUNDLE=/path/to/bundle` or an entry in `config/bundles.yaml`.
@@ -97,6 +111,7 @@ Tools: `ask` (full loop, cited answer), `grep`, `read`, `list`, `links`, `frontm
 | MCP server | Done, tested (read tools) |
 | Agent loop, subagents, compaction | Done, tested with Pydantic AI's `TestModel` |
 | Claude models, prompt caching, cost tracking | Done, tested offline; live smoke test is opt-in |
+| Several models in one smoke run (e.g. Claude and OpenAI) | Done, tested offline |
 | Proposals on git branches | Written; tests need the `write` extra |
 | Evals | Scorers and runner done; golden set has 5 starter items |
 | Vectors, ingestion, judge | Phase 3-5 (see the design doc) |
