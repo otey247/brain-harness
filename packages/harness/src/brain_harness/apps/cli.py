@@ -7,7 +7,7 @@ brain mcp [--transport streamable-http]
 brain serve [--port 8000]
 brain eval [--golden evals/golden/example.yaml]
 brain models                           # which model each role uses, and any missing key
-brain smoke [--model claude:<id>]      # one live question end to end, with tokens and cost
+brain smoke [--model claude:<id> --model openai:<id>]  # one live question per model, with tokens and cost
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 from brain_harness.config import load_settings
 
@@ -131,14 +132,15 @@ def cmd_models(args: argparse.Namespace) -> int:
     return 1 if missing else 0
 
 
-def cmd_smoke(args: argparse.Namespace) -> int:
-    """One real question against the example bundle; exits non-zero if the answer is not grounded."""
-    import os
+def _cost_text(usage: dict[str, Any]) -> str:
+    unpriced = int(usage.get("unpriced_responses") or 0)
+    if unpriced and not usage.get("cost_usd"):
+        return "cost unknown (no price listed for this model)"
+    text = f"cost ${usage.get('cost_usd', 0):.4f}"
+    return f"{text} (+{unpriced} unpriced responses)" if unpriced else text
 
-    if args.model:
-        os.environ["BRAIN_MODEL"] = args.model
-    if cmd_models(args):
-        return 1
+
+def _smoke_one(args: argparse.Namespace) -> tuple[bool, dict[str, Any]]:
     result = _harness(args).ask_sync(args.question)
     a, usage = result.answer, result.record.usage
     print()
@@ -152,11 +154,73 @@ def cmd_smoke(args: argparse.Namespace) -> int:
         f"requests {usage.get('requests')}  tool calls {usage.get('tool_calls')}  "
         f"input {usage.get('input_tokens')}  output {usage.get('output_tokens')}  "
         f"cache read {usage.get('cache_read_tokens')}  cache write {usage.get('cache_write_tokens')}  "
-        f"cost ${usage.get('cost_usd', 0):.4f}  {result.record.duration_s}s"
+        f"{_cost_text(usage)}  {result.record.duration_s}s"
     )
     grounded = bool(a.citations) and not a.abstained and result.citations.validity == 1.0
     print("smoke: PASS" if grounded else "smoke: FAIL (no verified citations, or a citation failed the check)")
-    return 0 if grounded else 3
+    return grounded, dict(usage)
+
+
+def cmd_smoke(args: argparse.Namespace) -> int:
+    """One real question per model against the example bundle.
+
+    ``--model`` can be given more than once to test several providers in one sitting
+    (for example a Claude model and an OpenAI model). Every model's API key is checked
+    before anything is sent, so a missing key costs nothing. Exits 0 only if every
+    model gives a grounded answer, 1 for a missing key or no models, 3 otherwise.
+    """
+    import os
+
+    from brain_harness.config import ROLE_NAMES
+    from brain_harness.models.registry import missing_key, normalize
+
+    models: list[str] = args.model or []
+    if not models:
+        if cmd_models(args):
+            return 1
+        try:
+            return 0 if _smoke_one(args)[0] else 3
+        except Exception as exc:
+            print(f"smoke: ERROR {type(exc).__name__}: {exc}")
+            return 3
+
+    missing = {k: m for m in models if (k := missing_key(m))}
+    for key, model in missing.items():
+        print(f"{key} is not set (needed for {normalize(model)}); nothing was run", file=sys.stderr)
+    if missing:
+        return 1
+
+    # --model means "every role uses this model", so per-role overrides would hide what is being tested.
+    for role in ROLE_NAMES:
+        os.environ.pop(f"BRAIN_{role.upper()}_MODEL", None)
+
+    results: list[tuple[str, str, dict[str, Any]]] = []
+    for model in models:
+        os.environ["BRAIN_MODEL"] = model
+        print(f"\n=== {normalize(model)} ===")
+        if cmd_models(args):
+            results.append((model, "FAIL", {}))
+            continue
+        try:
+            passed, usage = _smoke_one(args)
+            results.append((model, "PASS" if passed else "FAIL", usage))
+        except Exception as exc:  # one provider failing should not stop the next
+            print(f"smoke: ERROR {type(exc).__name__}: {exc}")
+            results.append((model, "ERROR", {}))
+
+    if len(models) > 1:
+        print("\nsummary")
+        for model, verdict, usage in results:
+            line = f"  {verdict:<5} {normalize(model)}"
+            if usage:
+                line += (
+                    f"  input {usage.get('input_tokens')}  output {usage.get('output_tokens')}  "
+                    f"cache read {usage.get('cache_read_tokens')}  {_cost_text(usage)}"
+                )
+            print(line)
+        total = sum(float(u.get("cost_usd") or 0) for _, _, u in results)
+        print(f"  total cost ${total:.4f}")
+    return 0 if all(v == "PASS" for _, v, _ in results) else 3
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -199,7 +263,11 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(func=cmd_models)
 
     p = sub.add_parser("smoke", help="ask one real question end to end and report tokens and cost")
-    p.add_argument("--model", help="use this model for every role, e.g. claude:<model id>")
+    p.add_argument(
+        "--model",
+        action="append",
+        help="use this model for every role, e.g. claude:<model id>; repeat it to test several models in turn",
+    )
     p.add_argument("--question", default=SMOKE_QUESTION)
     p.set_defaults(func=cmd_smoke)
 
