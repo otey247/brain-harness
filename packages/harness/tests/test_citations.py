@@ -28,7 +28,7 @@ def test_fabricated_quote_fails(bundle):
 
 
 def test_unknown_path_fails(bundle):
-    assert check_citation(bundle, GOOD.model_copy(update={"path": "nope.md"})) == "not a concept in this bundle"
+    assert check_citation(bundle, GOOD.model_copy(update={"path": "nope.md"})) == "not a file in this bundle"
 
 
 def test_verify_answer_drops_bad_and_labels_from_code(bundle):

@@ -14,6 +14,7 @@ instance backs the agent loop and the MCP server.
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import re
 import shutil
 import subprocess
@@ -26,8 +27,9 @@ from okf import Bundle, Status, TrustTier, trust_info
 from okf.model import Concept, parse_instant
 
 from brain_harness.config import Caps
+from brain_harness.index.chunks import ChunkIndex
 from brain_harness.index.sqlite_index import SqliteIndex
-from brain_harness.tools.caps import cap_output
+from brain_harness.tools.caps import cap_output, estimate_tokens
 
 
 class ToolError(ValueError):
@@ -57,9 +59,25 @@ class KnowledgeTools:
         scratch_dir: Path | None = None,
         now: datetime | None = None,
         index: SqliteIndex | None = None,
+        chunk_index: ChunkIndex | None = None,
+        search_mode: str = "hybrid",
+        delivery: str = "inline",
     ) -> None:
+        """``chunk_index`` makes ``search`` return line-addressed passages ranked by
+        ``search_mode`` (bm25, vector or hybrid). ``delivery="file"`` writes every
+        grep and search result to the scratch directory and returns a pointer to it
+        instead of the result (the grep paper's file-delivery condition).
+        """
+        if delivery not in {"inline", "file"}:
+            raise ValueError("delivery must be inline or file")
+        if delivery == "file" and scratch_dir is None:
+            raise ValueError("file delivery needs a scratch directory")
         self.bundle = bundle
         self.index = index
+        self.chunk_index = chunk_index
+        self.search_mode = search_mode
+        self.delivery = delivery
+        self._plain = set(bundle.other_markdown)
         self.root = bundle.root
         self.caps = caps or Caps()
         self.scratch_dir = scratch_dir
@@ -73,12 +91,26 @@ class KnowledgeTools:
         return self._now or datetime.now(UTC)
 
     def _cap(self, text: str, label: str) -> str:
+        if self.delivery == "file" and label in {"grep", "search"} and self.scratch_dir is not None:
+            return self._to_file(text, label)
         return cap_output(text, self.caps.tool_output_tokens, self.scratch_dir, label).text
+
+    def _to_file(self, text: str, label: str) -> str:
+        assert self.scratch_dir is not None
+        self.scratch_dir.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256(text.encode()).hexdigest()[:12]
+        name = f"{label}-{digest}.txt"
+        (self.scratch_dir / name).write_text(text, encoding="utf-8")
+        lines = text.count("\n") + 1
+        return (
+            f"{label} results saved to scratch:{name} ({lines} lines, ~{estimate_tokens(text)} tokens). "
+            f"Read or grep it with path='scratch:{name}'."
+        )
 
     def _label(self, rel: str) -> str:
         concept = self.bundle.concepts.get(rel)
         if concept is None:
-            return "not a concept"
+            return "markdown" if rel in self._plain else "not a concept"
         return f"{concept.type} · {trust_info(concept, self.now).label()}"
 
     def _safe_path(self, path: str) -> tuple[Path, str]:
@@ -123,6 +155,14 @@ class KnowledgeTools:
                 continue
             desc = f" - {concept.description}" if concept.description else ""
             entries.append(f"{path}  [{self._label(path)}]  {concept.title}{desc}")
+        for path in sorted(self._plain):
+            if not path.startswith(prefix):
+                continue
+            rest = path[len(prefix) :]
+            if "/" in rest:
+                subdirs.add(rest.split("/", 1)[0])
+            elif Path(rest).name not in {"README.md", "AGENTS.md"}:
+                entries.append(f"{path}  [markdown]")
         lines += [f"{prefix}{d}/" for d in sorted(subdirs)]
         lines += entries[: self.caps.list_entries]
         if len(entries) > self.caps.list_entries:
@@ -134,6 +174,7 @@ class KnowledgeTools:
         """Paths matching a glob pattern (e.g. ``decisions/*.md``), newest first."""
         files = [p for p in self.bundle.concepts if fnmatch.fnmatch(p, pattern)]
         files += [p for p in self.bundle.assets if fnmatch.fnmatch(p, pattern)]
+        files += [p for p in sorted(self._plain) if fnmatch.fnmatch(p, pattern)]
         files.sort(key=lambda p: (self.root / p).stat().st_mtime, reverse=True)
         shown = files[: self.caps.glob_paths]
         lines = [f"{p}  [{self._label(p)}]" for p in shown]
@@ -170,7 +211,7 @@ class KnowledgeTools:
         out: list[str] = []
         current_file: str | None = None
         for file_rel, payload in rows:
-            if not file_rel.startswith("scratch:") and file_rel in self.bundle.concepts:
+            if not file_rel.startswith("scratch:") and (file_rel in self.bundle.concepts or file_rel in self._plain):
                 self.ledger.grep_hits.add(file_rel)
             label = "" if file_rel.startswith("scratch:") else f"  [{self._label(file_rel)}]"
             if mode == "files":
@@ -387,13 +428,19 @@ class KnowledgeTools:
 
     # ---- search (optional index) -------------------------------------------------
     def search(self, query: str, k: int | None = None) -> str:
-        """Ranked pages from the local index (BM25, or hybrid when vectors are configured).
-
-        Off unless an index is attached; enable it only where evals show a gain.
-        """
+        """Ranked results for a natural-language query; each hit names a path and lines to ``read``."""
+        limit = min(k or self.caps.search_pages, self.caps.search_pages)
+        if self.chunk_index is not None:
+            passages = self.chunk_index.search(query, limit, self.search_mode)
+            rows = []
+            for h in passages:
+                self.ledger.grep_hits.add(h.path)
+                snippet = " ".join(h.text.split())[:300]
+                rows.append(f"{h.path}:L{h.start}-L{h.end}  [{self._label(h.path)}]  {snippet}")
+            return self._cap("\n".join(rows) or "(no matches)", "search")
         if self.index is None:
             raise ToolError("search is not enabled for this bundle; use grep, glob and frontmatter_query")
-        hits = self.index.search(query, min(k or self.caps.search_pages, self.caps.search_pages))
+        hits = self.index.search(query, limit)
         lines = [f"{h.path}  [{self._label(h.path)}]  {' '.join(h.snippet.split())}" for h in hits]
         commit = self.index.indexed_commit
         if commit:

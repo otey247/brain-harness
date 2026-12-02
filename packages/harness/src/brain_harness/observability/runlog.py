@@ -30,6 +30,8 @@ class RunRecord:
     tool_calls: dict[str, int] = field(default_factory=dict)
     usage: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
+    arm: str | None = None
+    delivery: str | None = None
     _t0: float = field(default_factory=time.perf_counter, repr=False)
 
     def finish(self) -> None:

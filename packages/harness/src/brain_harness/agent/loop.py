@@ -28,8 +28,9 @@ from brain_harness.agent.citations import CitationReport, verify_answer
 from brain_harness.agent.compaction import make_history_processor
 from brain_harness.agent.guards import RunGuard
 from brain_harness.agent.output import Answer, SearchReport
-from brain_harness.agent.prompts import SEARCHER, planner_prompt
+from brain_harness.agent.prompts import planner_prompt, searcher_prompt
 from brain_harness.config import BundleConfig, Settings
+from brain_harness.index.chunks import ChunkIndex
 from brain_harness.index.sqlite_index import SqliteIndex
 from brain_harness.models.registry import model_settings, resolve
 from brain_harness.observability.cost import messages_cost
@@ -37,6 +38,14 @@ from brain_harness.observability.runlog import RunLog, RunRecord
 from brain_harness.tools.knowledge import KnowledgeTools, ToolError
 
 READ_TOOLS = ("list", "glob", "grep", "read", "frontmatter_query", "links", "search")
+
+# Tool sets for the retrieval arms of the search experiment (evals/SEARCH-GRID.md).
+ARM_TOOLS = {
+    "grep": ("list", "glob", "grep", "read", "frontmatter_query", "links"),
+    "vector": ("list", "glob", "read", "frontmatter_query", "links", "search"),
+    "hybrid": READ_TOOLS,
+}
+ARM_SEARCH_MODE = {"vector": "vector", "hybrid": "hybrid"}
 
 
 @dataclass
@@ -83,10 +92,8 @@ def _guarded(name: str, method: Callable[..., str]) -> Callable[..., Any]:
     return tool
 
 
-def _register_read_tools(agent: Any, search_enabled: bool) -> None:
-    for name in READ_TOOLS:
-        if name == "search" and not search_enabled:
-            continue
+def _register_read_tools(agent: Any, names: tuple[str, ...]) -> None:
+    for name in names:
         agent.tool(_guarded(name, getattr(KnowledgeTools, name)), name=name)
 
 
@@ -99,12 +106,25 @@ class Harness:
         bundle_name: str | None = None,
         now: datetime | None = None,
         index_path: Path | None = None,
+        *,
+        arm: str | None = None,
+        delivery: str = "inline",
+        chunk_index: ChunkIndex | None = None,
     ) -> None:
+        """``arm`` (grep, vector or hybrid) fixes the retrieval tools for an experiment;
+        vector and hybrid need ``chunk_index``. ``delivery`` is inline or file."""
+        if arm is not None and arm not in ARM_TOOLS:
+            raise ValueError(f"arm must be one of {sorted(ARM_TOOLS)}")
+        if arm in ARM_SEARCH_MODE and chunk_index is None:
+            raise ValueError(f"the {arm} arm needs a chunk index")
         self.settings = settings
         self.bundle_name = bundle_name or settings.default_bundle
         self.bundle_cfg: BundleConfig = settings.bundle(bundle_name)
         self.bundle = Bundle.load(self.bundle_cfg.path)
         self.index = SqliteIndex(index_path) if index_path else None
+        self.arm = arm
+        self.delivery = delivery
+        self.chunk_index = chunk_index
         self.now = now
         self.run_log = RunLog(settings.run_log_dir)
         self._planner: Any = None
@@ -118,7 +138,15 @@ class Harness:
             scratch_dir=self.settings.scratch_dir,
             now=self.now,
             index=self.index,
+            chunk_index=self.chunk_index if self.arm in ARM_SEARCH_MODE else None,
+            search_mode=ARM_SEARCH_MODE.get(self.arm or "", "hybrid"),
+            delivery=self.delivery,
         )
+
+    def tool_names(self) -> tuple[str, ...]:
+        if self.arm is not None:
+            return ARM_TOOLS[self.arm]
+        return tuple(n for n in READ_TOOLS if n != "search" or self.index is not None)
 
     def reload(self) -> None:
         self.bundle = Bundle.load(self.bundle_cfg.path)
@@ -140,12 +168,12 @@ class Harness:
                 model_settings=model_settings(self.settings, "searcher") or None,
                 deps_type=Deps,
                 output_type=SearchReport,
-                instructions=SEARCHER,
+                instructions=searcher_prompt(self.arm),
                 capabilities=self._capabilities(),
                 retries=self.settings.budgets.model_retries,
                 name="searcher",
             )
-            _register_read_tools(agent, self.index is not None)
+            _register_read_tools(agent, self.tool_names())
             self._searcher = agent
         return self._searcher
 
@@ -159,12 +187,14 @@ class Harness:
                 model_settings=model_settings(self.settings, "planner") or None,
                 deps_type=Deps,
                 output_type=Answer,
-                instructions=planner_prompt(budgets.max_parallel_searchers, self.bundle.description),
+                instructions=planner_prompt(
+                    budgets.max_parallel_searchers, self.bundle.description or self.bundle_cfg.description, self.arm
+                ),
                 capabilities=self._capabilities(),
                 retries=budgets.model_retries,
                 name="planner",
             )
-            _register_read_tools(agent, self.index is not None)
+            _register_read_tools(agent, self.tool_names())
             searcher = self.searcher()
 
             async def delegate(ctx: RunContext[Deps], sub_question: str) -> str:
@@ -202,6 +232,9 @@ class Harness:
         roles = self.settings.roles
         models = {k: v["model"] for k, v in roles.model_dump().items() if v} if roles else {}
         record = RunRecord(question=question, bundle=self.bundle_name, models=models)
+        if self.arm is not None:
+            record.arm = self.arm
+            record.delivery = self.delivery
         limits = UsageLimits(
             request_limit=b.max_requests,
             tool_calls_limit=b.max_tool_calls,

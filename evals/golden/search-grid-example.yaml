@@ -1,0 +1,42 @@
+# Example question set for the search grid (evals/SEARCH-GRID.md), over the
+# synthetic notes in evals/fixtures/notes. Real sets live outside the repo
+# (private/), because they quote the corpus.
+#
+# kind: lookup | paraphrase | multi-hop | compare | absent
+# gold: the file and 1-based line range that answer the question, plus a short exact quote
+# expect_any: answer phrases; a correct answer contains at least one (case-insensitive)
+items:
+  - id: ex-lookup-01
+    kind: lookup
+    question: How many retries did we agree for the nightly ingestion job?
+    expect_paths: [ingest-sync.md]
+    gold:
+      - {path: ingest-sync.md, lines: [7, 7], quote: "cap it at three retries"}
+    expect_any: [three, "3"]
+  - id: ex-paraphrase-01
+    kind: paraphrase
+    question: What do we spend per picture on the outside annotation firm?
+    expect_paths: [vendor-review.md]
+    gold:
+      - {path: vendor-review.md, lines: [5, 5], quote: "twelve cents for every shelf photo"}
+    expect_any: [twelve cents, 12 cents]
+  - id: ex-multi-hop-01
+    kind: multi-hop
+    question: Who wants a second quote, and roughly how many photos a month does the current vendor handle?
+    expect_paths: [vendor-review.md]
+    gold:
+      - {path: vendor-review.md, lines: [7, 7], quote: "roughly forty thousand photos a month"}
+      - {path: vendor-review.md, lines: [9, 9], quote: "Priya wants a quote from a second vendor"}
+    expect_any: [Priya]
+  - id: ex-compare-01
+    kind: compare
+    question: How did the retry limit for the nightly job differ between the two conversations?
+    expect_paths: [ingest-sync.md, platform-plan.md]
+    gold:
+      - {path: ingest-sync.md, lines: [7, 7], quote: "three retries"}
+      - {path: platform-plan.md, lines: [9, 9], quote: "five attempts, not three"}
+    expect_any: [five]
+  - id: ex-absent-01
+    kind: absent
+    question: What is the disaster recovery target for the ingestion job?
+    expect_abstain: true
