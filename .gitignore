@@ -13,3 +13,6 @@ config/roles.yaml
 .env.*
 
 !.env.example
+
+# Private eval inputs and results (e.g. question sets built from confidential notes)
+private/

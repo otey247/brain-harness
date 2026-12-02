@@ -39,6 +39,7 @@ uv run brain ask "What is our current approach to retrieval?"
 uv run brain mcp                               # stdio MCP server
 uv run brain serve                             # HTTP API (api extra)
 uv run brain eval                              # golden set -> .brain/evals
+uv run python -m evals.search_grid --help       # grep vs vector vs hybrid (evals/SEARCH-GRID.md)
 uv run pytest -q
 ```
 

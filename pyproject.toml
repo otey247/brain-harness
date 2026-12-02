@@ -18,6 +18,12 @@ dev = [
     "mypy>=1.13",
     "types-PyYAML",
 ]
+# Local embeddings for the search-grid experiment. Kept out of the extras so CI
+# (which installs --all-extras) does not download an ONNX runtime.
+embeddings = [
+    "fastembed>=0.5",
+    "numpy>=1.26",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["packages/okf/tests", "packages/harness/tests", "evals/tests"]

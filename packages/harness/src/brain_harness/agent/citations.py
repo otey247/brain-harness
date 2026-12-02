@@ -41,9 +41,13 @@ def check_citation(bundle: Bundle, citation: Citation, slack: int = 2) -> str | 
     """
     path = citation.path.lstrip("/")
     concept = bundle.get(path)
-    if concept is None:
-        return "not a concept in this bundle"
-    lines = concept.raw.splitlines()
+    if concept is not None:
+        raw = concept.raw
+    elif path in bundle.other_markdown:  # plain Markdown corpora (no frontmatter)
+        raw = (bundle.root / path).read_text(encoding="utf-8", errors="replace")
+    else:
+        return "not a file in this bundle"
+    lines = raw.splitlines()
     if citation.start_line > len(lines) or citation.end_line < citation.start_line:
         return "line range outside the file"
     lo = max(1, citation.start_line - slack)
